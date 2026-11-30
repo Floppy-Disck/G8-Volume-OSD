@@ -4,20 +4,22 @@ A small Windows 11 tray utility that shows a volume overlay when the volume of a
 device changes. It's built for the Creative Sound Blaster G8: turning the G8's knob updates the
 Windows volume, but Windows doesn't show its own volume popup for that change.
 
-In its default mode the app **only observes**. It never changes volume, mute, default
-devices, audio routing, enhancements, drivers, services, or Creative settings. The Creative
-app can stay closed.
+By default the app opens the **built-in Windows 11 volume popup** when the knob turns. To do
+that it has to nudge the volume one step and back (see
+[Windows volume popup](#windows-volume-popup-default)).
 
-There's also an opt-in **experimental mode** that opens the built-in Windows 11 volume popup
-instead of the custom overlay. It has to nudge the volume one step and back to do that (see
-[Experimental: Windows volume popup](#experimental-windows-volume-popup)).
+The backup style, **Custom overlay**, shows the app's own overlay instead and **only
+observes**: it never changes volume, mute, default devices, audio routing, enhancements,
+drivers, services, or Creative settings. The Creative app can stay closed in both styles.
 
 ## Features
 
 - Event-driven: subscribes to Windows Core Audio `IAudioEndpointVolumeCallback`
-  notifications. It doesn't poll, inject into games, simulate media keys, or use
-  undocumented flyout hacks, and it never needs admin rights.
-- Compact Windows 11-style overlay with a volume glyph, an accent-colored bar, the
+  notifications. It doesn't poll, inject into games, or simulate media keys, and it never
+  needs admin rights.
+- Ignores changes that aren't a real turn (see [Spurious popups](#spurious-popups)), and
+  keeps a small `popup.log` so you can see what caused any popup you didn't expect.
+- Custom overlay style: compact Windows 11-style overlay with a volume glyph, an accent-colored bar, the
   percentage, and the mute state (a mute glyph and a greyed-out bar). It follows the
   system light/dark mode and accent color.
 - Appears at the bottom center of the **primary** monitor's work area (above the taskbar)
@@ -29,12 +31,14 @@ instead of the custom overlay. It has to nudge the volume one step and back to d
 - Non-activating and click-through (`WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW`,
   `MA_NOACTIVATE`). It never takes keyboard focus and never intercepts the mouse.
 - Tray menu:
-  - **Show volume overlay**: enable or disable the overlay (in both modes)
-  - **Use Windows volume popup (experimental)**: off by default; see below
+  - **Show volume overlay**: enable or disable the popup (in both styles)
+  - **Popup style**: *Windows 11 volume popup* (default) or *Custom overlay (never changes
+    the volume)*
   - **Playback device**: *Default playback device (follow Windows)*, or a specific endpoint
     (saved by endpoint ID)
   - **Preview overlay** (or left-click the tray icon)
   - **Launch at login**: opt-in, per-user, and removed again when unchecked
+  - **Open popup log**: opens `popup.log` (see [Spurious popups](#spurious-popups))
   - **Exit**
 - Single instance (per-session named mutex).
 
@@ -50,21 +54,54 @@ device submenu lists every active playback endpoint by its Windows name.
 
 ### What it can and can't detect
 
-The app reports **every** volume or mute change on the watched endpoint, whatever caused it:
-the G8 knob, the Windows volume slider, keyboard media keys, or another app. Windows doesn't
-expose which one it was, so the app doesn't try to tell knob changes apart from software
-changes.
+The app reports volume or mute changes on the watched endpoint, whatever caused them: the G8
+knob, the Windows volume slider, keyboard media keys, or another app. Windows doesn't expose
+which one it was, so the app can't tell knob changes apart from software changes. It does
+filter out the cases below, which are almost never a person turning the knob.
+
+### Spurious popups
+
+A popup with no knob turn means *something* changed the endpoint volume. The usual causes:
+
+- **Rounding flutter.** The level sits right on a percent boundary (for example 51.49% vs
+  51.51%), and the driver reports a tiny difference when it re-reads the G8's hardware level,
+  for instance when playback starts after the device was idle. This is more likely with the
+  Windows popup style, because the shell writes 2% grid values that the G8's dB steps can't
+  hit exactly. **Filtered:** a volume-only change must move the level at least 0.5% from the
+  last accepted level.
+- **Device events.** A monitor waking up its HDMI/DisplayPort audio, a USB device being
+  plugged in or re-enumerated, or the default device changing can make drivers re-sync the
+  volume. **Filtered:** changes within 1.5 s of any playback device event are ignored.
+- **Sleep/resume.** Drivers re-sync the hardware volume on wake. **Filtered:** changes from
+  resume until 7 s later are ignored.
+- **Other software.** Creative's app, voice chat apps (auto volume / attenuation), games, or
+  anti-cheat can set the master volume. These are real changes and still show a popup.
+
+`%LOCALAPPDATA%\G8VolumeOSD\popup.log` records the start of every popup burst (one line per
+knob turn, not per step), device, sleep/resume and lock/unlock events, and anything the
+filters suppressed. When a popup appears unexpectedly, note the time and choose **Open popup
+log** from the tray. A line looks like:
+
+```
+[2026-11-30 21:14:03.512] Popup: 52.00% -> 51.37%, context none, foreground Spotify
+```
+
+The levels show how big the change was. *context* is the event-context GUID the caller passed
+to Windows (`none` for hardware and many apps; a fixed GUID usually means one particular
+program). *foreground* is the app that had focus. Set `PopupLogEnabled` to `false` in
+`settings.json` to turn the log off.
 
 When you use media keys or the taskbar slider, Windows shows its own flyout **and** this
 overlay. Turn the overlay off from the tray if that bothers you.
 
-### Experimental: Windows volume popup
+### Windows volume popup (default)
 
 Windows has **no API** to show its own volume popup. It appears only when the shell itself
 handles a volume command (a media key, or a USB device that reports itself as a volume key).
 The G8 knob sets the volume directly instead, so Windows never shows the popup for it.
 
-With **Use Windows volume popup (experimental)** checked, the app works like this:
+With **Popup style > Windows 11 volume popup** selected (the default), the app works like
+this:
 
 1. On a volume change, if the app hasn't triggered the popup in the last
    `WindowsFlyoutRefreshMs` (default 1200 ms), it sends `APPCOMMAND_VOLUME_DOWN` +
@@ -80,7 +117,7 @@ With **Use Windows volume popup (experimental)** checked, the app works like thi
 3. The step-and-back from a trigger arrives within milliseconds, well inside the refresh
    interval, so it can't re-trigger itself and there's no feedback loop.
 
-Trade-offs (why it's opt-in):
+Trade-offs (switch to **Custom overlay** if any of these matter to you):
 
 - **It writes the volume.** Each trigger moves the volume one step and straight back. Windows
   snaps to its 2% grid, so an odd level ends on a neighboring even level (for example 23% →
@@ -160,7 +197,8 @@ machine). Use self-contained to copy the tool to a PC without it.
 
 | What | Where | When written |
 | --- | --- | --- |
-| Settings (`OverlayEnabled`, `UseWindowsFlyout`, `WindowsFlyoutRefreshMs`, `DeviceId`, `DeviceName`) | `%LOCALAPPDATA%\G8VolumeOSD\settings.json` | Only when you change an option in the tray menu |
+| Settings (`OverlayEnabled`, `UseWindowsFlyout`, `WindowsFlyoutRefreshMs`, `PopupLogEnabled`, `DeviceId`, `DeviceName`) | `%LOCALAPPDATA%\G8VolumeOSD\settings.json` | Only when you change an option in the tray menu |
+| Popup log | `%LOCALAPPDATA%\G8VolumeOSD\popup.log` | One line per popup burst (not per step), suppressed change, and device/power/session event; capped at 256 KB, with the previous file kept as `popup.old.log` |
 | Errors | `%LOCALAPPDATA%\G8VolumeOSD\error.log` | Only on unexpected errors (never per volume event); capped at 256 KB |
 | Launch at login | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `G8 Volume OSD` | Only when you toggle the menu item |
 
@@ -182,7 +220,8 @@ src/G8VolumeOsd/
   OverlayWindow.xaml(.cs)  the reused overlay window
   ThemeColors.cs           light/dark + accent colors
   TrayIcon.cs              NotifyIcon + menu (built on open)
-  WindowsFlyoutTrigger.cs  experimental: opens the built-in Windows volume popup
+  WindowsFlyoutTrigger.cs  opens the built-in Windows volume popup (default style)
+  PopupLog.cs              diagnostic popup.log
   AppSettings.cs, StartupRegistration.cs, ErrorLog.cs
 ```
 
@@ -195,11 +234,11 @@ src/G8VolumeOsd/
   audio state (`SetMasterVolumeLevel*`, `SetChannelVolumeLevel*`, `SetMute`) is declared as a
   parameterless `VtblGap_*` placeholder, and `IPropertyStore.SetValue/Commit` aren't declared.
   The app can't change audio settings through Core Audio, even by accident. The **only** code
-  path that affects volume is the opt-in `WindowsFlyoutTrigger`, which asks the shell for one
-  volume step down and one up (see *Experimental: Windows volume popup*).
+  path that affects volume is `WindowsFlyoutTrigger` (the default Windows popup style), which
+  asks the shell for one volume step down and one up (see *Windows volume popup*).
 - **Threading.** All COM calls run on the UI thread. Audio callbacks run on system worker
-  threads and do three things: read two fields from the notification struct, write a packed
-  64-bit value into a mailbox with `Interlocked.Exchange`, and post **at most one** dispatcher
+  threads and do three things: read the notification struct, swap the latest sample into a
+  mailbox with `Interlocked.Exchange`, and post **at most one** dispatcher
   operation (guarded by an interlocked flag). However fast the knob turns, at most one UI
   update is queued, and it always shows the latest value. Device notifications are coalesced
   the same way.
@@ -217,7 +256,7 @@ src/G8VolumeOsd/
     service restart, right-click the tray icon once.
 - **Startup and reconnect suppression.** The current level becomes the baseline when the app
   attaches. Notifications that match the baseline, or that arrive within 300 ms of attaching,
-  don't show the overlay.
+  don't show the overlay. See [Spurious popups](#spurious-popups) for the other filters.
 
 ## Measured footprint
 
@@ -249,7 +288,7 @@ effect on games.
 - [x] Static check: the interop layer has no callable volume or mute setters (see *Read-only by
       construction*)
 
-Experimental Windows-popup mode (run on the development machine, with the volume nudged by a
+Windows-popup style (run on the development machine, with the volume nudged by a
 test-only knob simulator in five 1% steps up, a 3 s pause, then five 1% steps down, and then
 restored):
 
@@ -261,11 +300,10 @@ restored):
 - [x] Even levels return exactly (22% → 22%). An odd level such as 22.37% snaps to 22% or 24%.
 - [x] The app kept running and wrote no `error.log`.
 
-Not automated: overlay appearance in default mode, tray menu interaction, and real G8 knob
-input.
+Not automated: custom overlay appearance, tray menu interaction, and real G8 knob input.
 
-The default-mode checks didn't change your volume. The experimental-mode test changed it
-briefly and restored it.
+The custom-overlay checks didn't change your volume. The Windows-popup test changed it briefly
+and restored it.
 
 ### Manual hardware checklist (please run)
 
@@ -293,10 +331,10 @@ briefly and restored it.
    the knob for 30 s and compare.
 10. **Never writes audio settings:** note the volume and mute of each device, run the app
     through the steps above, and confirm nothing changed except what you changed yourself. In
-    default mode the app has no code path that sets volume or mute (see *Read-only by
-    construction*).
-11. **Experimental Windows popup:** check *Use Windows volume popup (experimental)* and turn
-    the knob. The **Windows** popup opens, follows the knob, **stays open through a long
+    the custom-overlay style the app has no code path that sets volume or mute (see
+    *Read-only by construction*).
+11. **Windows popup (default style):** with *Popup style > Windows 11 volume popup* selected,
+    turn the knob. The **Windows** popup opens, follows the knob, **stays open through a long
     turn**, and closes 2–3 s after you stop, with no custom overlay. Pause and turn again: it
     opens again. Mute: the custom overlay
     shows instead, and you stay muted. In a game, the game shouldn't react to the popup (no

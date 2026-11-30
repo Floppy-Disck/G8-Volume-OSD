@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -10,6 +11,14 @@ namespace G8VolumeOsd.Audio;
 internal readonly record struct VolumeState(int Percent, bool Muted);
 
 internal readonly record struct PlaybackDevice(string Id, string Name);
+
+/// <summary>
+/// One accepted volume / mute change. <see cref="Context"/> is the event-context GUID the
+/// caller passed to Core Audio (GUID_NULL for most hardware and many app changes); it is
+/// only used for the diagnostic log.
+/// </summary>
+internal readonly record struct VolumeChange(
+    VolumeState Previous, VolumeState Current, float PreviousLevel, float Level, Guid Context);
 
 /// <summary>
 /// Observes the master volume / mute of one playback endpoint via
@@ -26,6 +35,21 @@ internal sealed class VolumeMonitor : IDisposable
 {
     /// <summary>Ignore notifications immediately after (re)attaching so a reconnect never shows the overlay.</summary>
     private const int AttachGraceMs = 300;
+
+    /// <summary>
+    /// Ignore notifications shortly after any device add/remove/state/default change. Drivers
+    /// often re-sync the hardware volume around these events (a monitor waking up its HDMI
+    /// endpoint, a USB re-enumeration), which is not the user turning the knob.
+    /// </summary>
+    private const int DeviceEventQuietMs = 1500;
+
+    /// <summary>
+    /// A volume-only change must move the level by at least this much (0.5%) from the last
+    /// accepted level. Rounded percentages flip when the level sits on a boundary (for example
+    /// 0.5149 vs 0.5151 = 51% vs 52%), and USB drivers that map hardware dB steps back to a
+    /// scalar can report such tiny differences on their own. A real knob step is far larger.
+    /// </summary>
+    private const float MinLevelDelta = 0.005f;
 
     /// <summary>Bounded one-shot retries after failures; afterwards wait for the next device event.</summary>
     private static readonly int[] RetryDelaysMs = { 2000, 5000, 15000 };
@@ -45,13 +69,17 @@ internal sealed class VolumeMonitor : IDisposable
     private string? _attachedDeviceId;
     private int _generation;
     private VolumeState _lastState;
-    private long _attachedAtMs;
+    private float _lastLevel;
+    private long _quietUntilMs;
+    private string? _quietReason;
     private int _retryAttempt;
     private bool _disposed;
 
-    // Cross-thread mailbox written by audio callbacks.
-    // Layout: (generation << 32) | (muted ? 0x100 : 0) | percent
-    private long _pendingVolume;
+    // Cross-thread mailbox written by audio callbacks: always the latest sample.
+    private VolumeSample? _pendingSample;
+
+    // Device events to log; written to disk on the UI thread, never on the audio thread.
+    private readonly ConcurrentQueue<string> _pendingDeviceLog = new();
     private int _volumeDispatchQueued;
     private int _deviceDispatchQueued;
     private int _attachedDeviceInvalidated;
@@ -69,8 +97,8 @@ internal sealed class VolumeMonitor : IDisposable
         };
     }
 
-    /// <summary>Raised on the UI thread when the observed volume or mute state changes: (previous, current).</summary>
-    public event Action<VolumeState, VolumeState>? VolumeChanged;
+    /// <summary>Raised on the UI thread when the observed volume or mute state changes.</summary>
+    public event Action<VolumeChange>? VolumeChanged;
 
     /// <summary>Raised on the UI thread when the attached device (or lack of one) may have changed.</summary>
     public event Action? StatusChanged;
@@ -104,6 +132,20 @@ internal sealed class VolumeMonitor : IDisposable
         else
         {
             Reconcile();
+        }
+    }
+
+    /// <summary>
+    /// Changes that arrive within <paramref name="duration"/> update the baseline but don't
+    /// raise <see cref="VolumeChanged"/> (used around sleep/resume and device events).
+    /// </summary>
+    public void SuppressFor(TimeSpan duration, string reason)
+    {
+        long until = Environment.TickCount64 + (long)duration.TotalMilliseconds;
+        if (until > _quietUntilMs)
+        {
+            _quietUntilMs = until;
+            _quietReason = reason;
         }
     }
 
@@ -363,8 +405,9 @@ internal sealed class VolumeMonitor : IDisposable
             _endpointVolume = volume;
             _volumeCallback = callback;
             _lastState = ToState(level, muted);
-            _attachedAtMs = Environment.TickCount64;
+            _lastLevel = Clamp(level);
             AttachedDeviceName = GetFriendlyName(device);
+            SuppressFor(TimeSpan.FromMilliseconds(AttachGraceMs), "attach");
             Volatile.Write(ref _attachedDeviceId, deviceId);
         }
         catch
@@ -435,28 +478,41 @@ internal sealed class VolumeMonitor : IDisposable
     {
         // Full fence before reading, so a notification that lands after this point posts again.
         Interlocked.Exchange(ref _volumeDispatchQueued, 0);
-        long packed = Interlocked.Read(ref _pendingVolume);
+        VolumeSample? sample = Volatile.Read(ref _pendingSample);
 
-        if (_disposed || _endpointVolume == null || (int)(packed >> 32) != _generation)
+        if (_disposed || _endpointVolume == null || sample == null || sample.Generation != _generation)
         {
             return;
         }
 
-        int bits = (int)(packed & 0xFFFFFFFF);
-        var state = new VolumeState(bits & 0xFF, (bits & 0x100) != 0);
+        var state = ToState(sample.Level, sample.Muted);
         if (state == _lastState)
         {
             return;
         }
 
-        VolumeState previous = _lastState;
-        _lastState = state;
-        if (Environment.TickCount64 - _attachedAtMs < AttachGraceMs)
+        // Rounding flutter on a percent boundary is not a real change. The baseline stays put,
+        // so a genuine slow movement still accumulates past the threshold.
+        if (state.Muted == _lastState.Muted && MathF.Abs(sample.Level - _lastLevel) < MinLevelDelta)
         {
             return;
         }
 
-        VolumeChanged?.Invoke(previous, state);
+        var change = new VolumeChange(_lastState, state, _lastLevel, sample.Level, sample.Context);
+        _lastState = state;
+        _lastLevel = sample.Level;
+
+        if (Environment.TickCount64 < _quietUntilMs)
+        {
+            if (_quietReason != "attach")
+            {
+                PopupLog.Write($"Suppressed ({_quietReason}): {Describe(change)}");
+            }
+
+            return;
+        }
+
+        VolumeChanged?.Invoke(change);
     }
 
     private void ProcessDeviceChange()
@@ -466,6 +522,13 @@ internal sealed class VolumeMonitor : IDisposable
         {
             return;
         }
+
+        while (_pendingDeviceLog.TryDequeue(out string? line))
+        {
+            PopupLog.Write(line);
+        }
+
+        SuppressFor(TimeSpan.FromMilliseconds(DeviceEventQuietMs), "device event");
 
         if (Interlocked.Exchange(ref _attachedDeviceInvalidated, 0) == 1)
         {
@@ -488,12 +551,11 @@ internal sealed class VolumeMonitor : IDisposable
     private void OnVolumeNotification(int generation, IntPtr data)
     {
         // AUDIO_VOLUME_NOTIFICATION_DATA: GUID guidEventContext; BOOL bMuted; float fMasterVolume; ...
+        Guid context = Marshal.PtrToStructure<Guid>(data);
         bool muted = Marshal.ReadInt32(data, 16) != 0;
-        float level = BitConverter.Int32BitsToSingle(Marshal.ReadInt32(data, 20));
-        int percent = ToPercent(level);
+        float level = Clamp(BitConverter.Int32BitsToSingle(Marshal.ReadInt32(data, 20)));
 
-        long packed = ((long)generation << 32) | (uint)(percent | (muted ? 0x100 : 0));
-        Interlocked.Exchange(ref _pendingVolume, packed);
+        Interlocked.Exchange(ref _pendingSample, new VolumeSample(generation, level, muted, context));
 
         if (Interlocked.Exchange(ref _volumeDispatchQueued, 1) == 0)
         {
@@ -501,8 +563,13 @@ internal sealed class VolumeMonitor : IDisposable
         }
     }
 
-    private void OnDeviceNotification(string? deviceId, bool mayInvalidateAttached)
+    private void OnDeviceNotification(string kind, string? deviceId, bool mayInvalidateAttached)
     {
+        if (_pendingDeviceLog.Count < 64)
+        {
+            _pendingDeviceLog.Enqueue($"Device event: {kind} {deviceId}".TrimEnd());
+        }
+
         if (mayInvalidateAttached && deviceId != null &&
             string.Equals(deviceId, Volatile.Read(ref _attachedDeviceId), StringComparison.OrdinalIgnoreCase))
         {
@@ -519,15 +586,20 @@ internal sealed class VolumeMonitor : IDisposable
 
     private static VolumeState ToState(float level, bool muted) => new(ToPercent(level), muted);
 
-    private static int ToPercent(float level)
-    {
-        if (float.IsNaN(level))
-        {
-            return 0;
-        }
+    private static float Clamp(float level) => float.IsNaN(level) ? 0f : Math.Clamp(level, 0f, 1f);
 
-        return (int)MathF.Round(Math.Clamp(level, 0f, 1f) * 100f);
+    private static int ToPercent(float level) => (int)MathF.Round(Clamp(level) * 100f);
+
+    internal static string Describe(VolumeChange c)
+    {
+        string mute = c.Previous.Muted == c.Current.Muted
+            ? (c.Current.Muted ? " (muted)" : "")
+            : (c.Current.Muted ? " (muted)" : " (unmuted)");
+        string context = c.Context == Guid.Empty ? "none" : c.Context.ToString();
+        return $"{c.PreviousLevel * 100f:0.00}% -> {c.Level * 100f:0.00}%{mute}, context {context}";
     }
+
+    private sealed record VolumeSample(int Generation, float Level, bool Muted, Guid Context);
 
     private static string GetFriendlyName(IMMDevice device)
     {
@@ -631,23 +703,23 @@ internal sealed class VolumeMonitor : IDisposable
 
         public DeviceNotificationClient(VolumeMonitor owner) => _owner = owner;
 
-        public int OnDeviceStateChanged(string deviceId, uint newState) => Notify(deviceId, true);
+        public int OnDeviceStateChanged(string deviceId, uint newState) => Notify($"state {newState}", deviceId, true);
 
-        public int OnDeviceAdded(string deviceId) => Notify(deviceId, false);
+        public int OnDeviceAdded(string deviceId) => Notify("added", deviceId, false);
 
-        public int OnDeviceRemoved(string deviceId) => Notify(deviceId, true);
+        public int OnDeviceRemoved(string deviceId) => Notify("removed", deviceId, true);
 
         public int OnDefaultDeviceChanged(EDataFlow flow, ERole role, string? defaultDeviceId) =>
-            flow == EDataFlow.Render && role == ERole.Console ? Notify(null, false) : 0;
+            flow == EDataFlow.Render && role == ERole.Console ? Notify("default changed", defaultDeviceId, false) : 0;
 
         // Fires frequently (e.g. on every property tweak); not relevant to us.
         public int OnPropertyValueChanged(string deviceId, PropertyKey key) => 0;
 
-        private int Notify(string? deviceId, bool mayInvalidateAttached)
+        private int Notify(string kind, string? deviceId, bool mayInvalidateAttached)
         {
             try
             {
-                _owner.OnDeviceNotification(deviceId, mayInvalidateAttached);
+                _owner.OnDeviceNotification(kind, deviceId, mayInvalidateAttached);
             }
             catch (Exception)
             {

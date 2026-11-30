@@ -13,6 +13,12 @@ public partial class App : Application
     private const string InstanceMutexName = @"Local\G8VolumeOSD-3F6C2A61-8E4B-4B2D-9C8A-5D1E7B0A9F42";
     private static readonly TimeSpan ResumeSettleDelay = TimeSpan.FromSeconds(2);
 
+    /// <summary>Drivers re-sync the hardware volume after wake; don't treat that as a knob turn.</summary>
+    private static readonly TimeSpan ResumeQuietPeriod = TimeSpan.FromSeconds(5);
+
+    /// <summary>A change this long after the previous one starts a new "burst" in the popup log.</summary>
+    private const long BurstGapMs = 3000;
+
     private Mutex? _instanceMutex;
     private AppSettings _settings = new();
     private OverlayWindow? _overlay;
@@ -21,9 +27,10 @@ public partial class App : Application
     private WindowsFlyoutTrigger? _flyout;
     private bool _systemEventsHooked;
 
-    // Experimental Windows-flyout mode.
+    // Windows-flyout mode.
     private long _lastFlyoutTriggerMs = long.MinValue / 2;
     private bool _flyoutActive;
+    private long _lastChangeMs = long.MinValue / 2;
 
     internal bool UseWindowsFlyout => _settings.UseWindowsFlyout;
 
@@ -67,6 +74,7 @@ public partial class App : Application
         if (attached && _settings.UseWindowsFlyout && !state.Muted)
         {
             // Round down, never up, when the user only asked for a preview.
+            PopupLog.Write("Preview (tray click or menu)");
             _overlay.HideNow();
             TriggerWindowsFlyout(turningUp: false);
             return;
@@ -94,6 +102,8 @@ public partial class App : Application
         DispatcherUnhandledException += OnDispatcherUnhandledException;
 
         _settings = AppSettings.Load();
+        PopupLog.Enabled = _settings.PopupLogEnabled;
+        PopupLog.Write($"Started, mode: {(_settings.UseWindowsFlyout ? "Windows popup" : "custom overlay")}");
         _overlay = new OverlayWindow();
         _flyout = new WindowsFlyoutTrigger();
         _monitor = new VolumeMonitor(Dispatcher);
@@ -105,6 +115,7 @@ public partial class App : Application
 
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
+        SystemEvents.SessionSwitch += OnSessionSwitch;
         _systemEventsHooked = true;
     }
 
@@ -114,6 +125,7 @@ public partial class App : Application
         {
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+            SystemEvents.SessionSwitch -= OnSessionSwitch;
         }
 
         _monitor?.Dispose();
@@ -130,8 +142,22 @@ public partial class App : Application
         base.OnExit(e);
     }
 
-    private void OnVolumeChanged(VolumeState previous, VolumeState current)
+    private void OnVolumeChanged(VolumeChange change)
     {
+        VolumeState previous = change.Previous;
+        VolumeState current = change.Current;
+
+        // Log the first change of each burst: that is the moment a popup appears "out of
+        // nowhere". Later steps of the same knob turn are not logged.
+        long now = Environment.TickCount64;
+        if (now - _lastChangeMs >= BurstGapMs)
+        {
+            PopupLog.Write($"Popup: {VolumeMonitor.Describe(change)}, foreground {PopupLog.ForegroundProcessName()}" +
+                           (_settings.OverlayEnabled ? "" : " (overlay disabled, not shown)"));
+        }
+
+        _lastChangeMs = now;
+
         if (!_settings.OverlayEnabled)
         {
             return;
@@ -145,7 +171,7 @@ public partial class App : Application
             // opened. Open it at the start of a turn and re-open it while the turn continues.
             // The step-and-back from our own trigger arrives within milliseconds, well inside
             // the refresh interval, so it can never retrigger itself.
-            long sinceTrigger = Environment.TickCount64 - _lastFlyoutTriggerMs;
+            long sinceTrigger = now - _lastFlyoutTriggerMs;
             if (!_flyoutActive || sinceTrigger >= _settings.WindowsFlyoutRefreshMs)
             {
                 _overlay?.HideNow();
@@ -174,14 +200,25 @@ public partial class App : Application
         {
             if (mode == PowerModes.Suspend)
             {
+                PopupLog.Write("Sleep");
                 _overlay?.HideNow();
             }
             else if (mode == PowerModes.Resume)
             {
+                PopupLog.Write("Resume");
+
                 // Endpoints may be re-enumerated after resume; rebuild once after they settle.
+                // Anything the driver reports before then is a re-sync, not the knob.
+                _monitor?.SuppressFor(ResumeSettleDelay + ResumeQuietPeriod, "resume");
                 _monitor?.RestartAfter(ResumeSettleDelay);
             }
         });
+    }
+
+    private void OnSessionSwitch(object? sender, SessionSwitchEventArgs e)
+    {
+        SessionSwitchReason reason = e.Reason;
+        Dispatcher.BeginInvoke(() => PopupLog.Write($"Session: {reason}"));
     }
 
     private void OnUserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e)

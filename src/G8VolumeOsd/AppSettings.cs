@@ -15,10 +15,13 @@ public sealed class AppSettings
     public bool OverlayEnabled { get; set; } = true;
 
     /// <summary>
-    /// Experimental: show the built-in Windows volume flyout instead of the custom overlay.
-    /// Unlike the default mode, this nudges the volume one step and back to open the flyout.
+    /// Show the built-in Windows 11 volume flyout (the default). It nudges the volume one step
+    /// and back to open the flyout. False uses the custom overlay, which never writes the volume.
     /// </summary>
-    public bool UseWindowsFlyout { get; set; }
+    public bool UseWindowsFlyout { get; set; } = true;
+
+    /// <summary>Write %LOCALAPPDATA%\G8VolumeOSD\popup.log (one line per popup burst and device event).</summary>
+    public bool PopupLogEnabled { get; set; } = true;
 
     /// <summary>
     /// The Windows flyout closes about 2-3 s after it was opened, even while the volume keeps

@@ -14,7 +14,7 @@
     <RootNamespace>G8VolumeOsd</RootNamespace>
     <Product>G8 Volume OSD</Product>
     <Description>Volume overlay for hardware volume knobs (Sound Blaster G8).</Description>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
 
     <ApplicationManifest>app.manifest</ApplicationManifest>
 

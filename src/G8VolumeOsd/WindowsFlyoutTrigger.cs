@@ -5,7 +5,7 @@ using G8VolumeOsd.Interop;
 namespace G8VolumeOsd;
 
 /// <summary>
-/// EXPERIMENTAL. Opens the built-in Windows volume flyout.
+/// Opens the built-in Windows volume flyout (the default popup style).
 ///
 /// Windows has no API to show the flyout; it appears only when the shell itself handles a
 /// volume command. We send APPCOMMAND_VOLUME_DOWN + APPCOMMAND_VOLUME_UP (or the reverse) to

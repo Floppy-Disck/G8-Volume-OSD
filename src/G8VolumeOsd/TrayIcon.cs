@@ -1,9 +1,11 @@
 using System;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
+using System.IO;
 using System.Windows.Forms;
 using G8VolumeOsd.Audio;
 using G8VolumeOsd.Interop;
@@ -116,16 +118,7 @@ internal sealed class TrayIcon : IDisposable
         overlay.Click += (_, _) => _app.SetOverlayEnabled(!_settings.OverlayEnabled);
         _menu.Items.Add(overlay);
 
-        var windowsFlyout = new ToolStripMenuItem("Use Windows volume popup (experimental)")
-        {
-            Checked = _app.UseWindowsFlyout,
-            Enabled = _settings.OverlayEnabled,
-            ToolTipText = "Opens the built-in Windows 11 volume popup when the knob starts turning. " +
-                          "Briefly steps the volume down and up (snaps to the 2% grid). Mute still uses the custom overlay.",
-        };
-        windowsFlyout.Click += (_, _) => _app.SetUseWindowsFlyout(!_app.UseWindowsFlyout);
-        _menu.Items.Add(windowsFlyout);
-
+        _menu.Items.Add(BuildStyleMenu());
         _menu.Items.Add(BuildDeviceMenu());
 
         var preview = new ToolStripMenuItem("Preview overlay");
@@ -136,6 +129,14 @@ internal sealed class TrayIcon : IDisposable
         startup.Click += (_, _) => StartupRegistration.SetEnabled(!StartupRegistration.IsEnabled());
         _menu.Items.Add(startup);
 
+        var log = new ToolStripMenuItem("Open popup log")
+        {
+            Enabled = File.Exists(PopupLog.FilePath),
+            ToolTipText = "Lists when each popup appeared and what else happened around it.",
+        };
+        log.Click += (_, _) => OpenPopupLog();
+        _menu.Items.Add(log);
+
         _menu.Items.Add(new ToolStripSeparator());
 
         var exit = new ToolStripMenuItem("Exit");
@@ -143,6 +144,42 @@ internal sealed class TrayIcon : IDisposable
         _menu.Items.Add(exit);
 
         e.Cancel = false;
+    }
+
+    private ToolStripMenuItem BuildStyleMenu()
+    {
+        var root = new ToolStripMenuItem("Popup style") { Enabled = _settings.OverlayEnabled };
+
+        var windows = new ToolStripMenuItem("Windows 11 volume popup")
+        {
+            Checked = _app.UseWindowsFlyout,
+            ToolTipText = "Opens the built-in Windows 11 volume popup when the knob turns. " +
+                          "Briefly steps the volume down and up (snaps to the 2% grid). Mute uses the custom overlay.",
+        };
+        windows.Click += (_, _) => _app.SetUseWindowsFlyout(true);
+        root.DropDownItems.Add(windows);
+
+        var custom = new ToolStripMenuItem("Custom overlay (never changes the volume)")
+        {
+            Checked = !_app.UseWindowsFlyout,
+            ToolTipText = "The app's own overlay. Only observes the volume.",
+        };
+        custom.Click += (_, _) => _app.SetUseWindowsFlyout(false);
+        root.DropDownItems.Add(custom);
+
+        return root;
+    }
+
+    private static void OpenPopupLog()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(PopupLog.FilePath) { UseShellExecute = true })?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.Write("Opening popup log failed", ex);
+        }
     }
 
     private ToolStripMenuItem BuildDeviceMenu()
